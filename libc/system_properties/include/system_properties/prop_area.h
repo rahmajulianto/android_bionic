@@ -94,6 +94,7 @@ class prop_area {
   static prop_area* map_prop_area_rw(const char* filename, const char* context,
                                      bool* fsetxattr_failed);
   static prop_area* map_prop_area(const char* filename);
+  static bool remap_prop_area_in_place(const char* filename, prop_area* existing);
   static void unmap_prop_area(prop_area** pa) {
     if (*pa) {
       munmap(*pa, pa_size_);

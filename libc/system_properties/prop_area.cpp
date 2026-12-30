@@ -143,6 +143,25 @@ prop_area* prop_area::map_prop_area(const char* filename) {
   return map_result;
 }
 
+bool prop_area::remap_prop_area_in_place(const char* filename, prop_area* existing) {
+  if (!existing || pa_size_ == 0) return false;
+  int fd = open(filename, O_CLOEXEC | O_NOFOLLOW | O_RDONLY);
+  if (fd == -1) return false;
+
+  struct stat fd_stat;
+  if (fstat(fd, &fd_stat) < 0 ||
+      fd_stat.st_uid != 0 || fd_stat.st_gid != 0 ||
+      (fd_stat.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+      static_cast<size_t>(fd_stat.st_size) != pa_size_) {
+    close(fd);
+    return false;
+  }
+
+  void* map_result = mmap(existing, pa_size_, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+  close(fd);
+  return map_result == existing;
+}
+
 void* prop_area::allocate_obj(const size_t size, uint_least32_t* const off) {
   const size_t aligned = __BIONIC_ALIGN(size, sizeof(uint_least32_t));
   if (bytes_used_ + aligned > pa_data_size_) {

@@ -29,6 +29,7 @@
 #pragma once
 
 #include <string.h>
+#include <unistd.h>
 
 #define _REALLY_INCLUDE_SYS__SYSTEM_PROPERTIES_H_
 #include <sys/_system_properties.h>
@@ -44,7 +45,8 @@ class CachedProperty {
       cached_area_serial_(0),
       cached_property_serial_(0),
       is_read_only_(strncmp(property_name, "ro.", 3) == 0),
-      read_only_property_(nullptr) {
+      read_only_property_(nullptr),
+      cached_uid_(static_cast<uid_t>(-1)) {
     cached_value_[0] = '\0';
   }
 
@@ -60,6 +62,14 @@ class CachedProperty {
   // The returned pointer is valid until the next call to Get. It is the caller's responsibility
   // to provide a lock for thread-safety.
   const char* Get() {
+    uid_t cur_uid = getuid();
+    if (cached_uid_ != cur_uid) {
+      prop_info_ = nullptr;
+      cached_area_serial_ = 0;
+      cached_property_serial_ = 0;
+      read_only_property_ = nullptr;
+      cached_uid_ = cur_uid;
+    }
     // Do we have a `struct prop_info` yet?
     if (prop_info_ == nullptr) {
       // `__system_property_find` is expensive, so only retry if a property
@@ -92,6 +102,7 @@ class CachedProperty {
   char cached_value_[PROP_VALUE_MAX];
   bool is_read_only_;
   const char* read_only_property_;
+  uid_t cached_uid_;
 
   static void Callback(void* data, const char*, const char* value, uint32_t serial) {
     CachedProperty* instance = reinterpret_cast<CachedProperty*>(data);

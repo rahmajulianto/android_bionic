@@ -1724,6 +1724,7 @@ LIBC_PLATFORM {
     __system_property_area__; # var
     __system_property_area_init;
     __system_property_set_filename;
+    __bionic_set_process_prop_overrides;
     __system_property_update;
     android_fdsan_get_fd_table;
     android_net_res_stats_get_info_for_net;

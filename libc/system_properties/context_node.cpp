@@ -78,8 +78,15 @@ void ContextNode::ResetAccess() {
   if (!CheckAccess()) {
     Unmap();
     no_access_ = true;
-  } else {
-    no_access_ = false;
+    return;
+  }
+  no_access_ = false;
+  if (pa_ != nullptr && (getuid() % 100000U) >= 10000U) {
+    char filename[PROP_FILENAME_MAX];
+    int len = async_safe_format_buffer(filename, sizeof(filename), "%s/%s", filename_, context_);
+    if (len > 0 && len < PROP_FILENAME_MAX) {
+      prop_area::remap_prop_area_in_place(filename, pa_);
+    }
   }
 }
 
