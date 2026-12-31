@@ -21,7 +21,6 @@ je_tsd_booted
 malloc_disabled_tcache
 malloc_slow_flags
 mmap_flags
-restartloop
 _ZL24gHeapprofdInitInProgress
 _ZL27gHeapprofdInitHookInstalled
 _ZL23gZygoteChildProfileable
@@ -36,7 +35,7 @@ ru_seed2
 ru_x
 _ZZ12bindresvportE4port
 a0
-__atexit
+g_array
 atexit_mutex
 b0
 ctl_arenas

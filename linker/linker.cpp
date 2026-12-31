@@ -418,15 +418,37 @@ _Unwind_Ptr do_dl_unwind_find_exidx(_Unwind_Ptr pc, int* pcount) {
 
 // Here, we only have to provide a callback to iterate across all the
 // loaded libraries. gcc_eh does the rest.
+struct dl_phdr_info_extended {
+  ElfW(Addr) dlpi_addr;
+  const char* dlpi_name;
+  const ElfW(Phdr)* dlpi_phdr;
+  ElfW(Half) dlpi_phnum;
+  unsigned long long dlpi_adds;
+  unsigned long long dlpi_subs;
+};
+
 int do_dl_iterate_phdr(int (*cb)(dl_phdr_info* info, size_t size, void* data), void* data) {
   int rv = 0;
+  unsigned long long live_count = 0;
   for (soinfo* si = solist_get_head(); si != nullptr; si = si->next) {
-    dl_phdr_info dl_info;
+    live_count++;
+  }
+  unsigned long long adds = solist_get_adds();
+  unsigned long long subs = solist_get_subs();
+  if (adds < subs + live_count) {
+    adds = subs + live_count;
+  } else if ((adds - subs) > live_count) {
+    subs += (adds - subs) - live_count;
+  }
+  for (soinfo* si = solist_get_head(); si != nullptr; si = si->next) {
+    dl_phdr_info_extended dl_info;
     dl_info.dlpi_addr = si->link_map_head.l_addr;
     dl_info.dlpi_name = si->link_map_head.l_name;
     dl_info.dlpi_phdr = si->phdr;
     dl_info.dlpi_phnum = si->phnum;
-    rv = cb(&dl_info, sizeof(dl_phdr_info), data);
+    dl_info.dlpi_adds = adds;
+    dl_info.dlpi_subs = subs;
+    rv = cb(reinterpret_cast<dl_phdr_info*>(&dl_info), sizeof(dl_phdr_info_extended), data);
     if (rv != 0) {
       break;
     }

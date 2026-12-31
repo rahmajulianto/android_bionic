@@ -1,200 +1,271 @@
-/*	$OpenBSD: atexit.c,v 1.20 2014/07/11 09:51:37 kettenis Exp $ */
 /*
- * Copyright (c) 2002 Daniel Hartmeier
+ * Copyright (C) 2020 The Android Open Source Project
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
  * are met:
- *
- *    - Redistributions of source code must retain the above copyright
- *      notice, this list of conditions and the following disclaimer.
- *    - Redistributions in binary form must reproduce the above
- *      copyright notice, this list of conditions and the following
- *      disclaimer in the documentation and/or other materials provided
- *      with the distribution.
+ *  * Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *  * Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
  *
  * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
  * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
  * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
  * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
- * COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
  * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
- * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
- * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
- * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
- * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
- * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
- * POSSIBILITY OF SUCH DAMAGE.
- *
+ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
+ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+ * OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+/*
+ * Backport of AOSP Bionic flat AtexitArray (bionic/libc/bionic/atexit.cpp)
+ * onto Android 10 libc. Replaces the legacy OpenBSD linked-list page header
+ * with a contiguous AtexitEntry table and recompaction logic, growing via
+ * mmap + memcpy + munmap so Android 10 seccomp policies (which block or
+ * restrict MREMAP_MAYMOVE) never trigger SIGSYS.
  */
 
 #include "atexit.h"
 
+#include <errno.h>
 #include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <sys/mman.h>
+#include <sys/param.h>
 #include <sys/prctl.h>
 #include <sys/types.h>
 
-static pthread_mutex_t g_atexit_lock = PTHREAD_MUTEX_INITIALIZER;
-#define _ATEXIT_LOCK() pthread_mutex_lock(&g_atexit_lock)
-#define _ATEXIT_UNLOCK() pthread_mutex_unlock(&g_atexit_lock)
+#include <async_safe/log.h>
 
-struct atexit {
-	struct atexit *next;		/* next in list */
-	int ind;			/* next index in this table */
-	int max;			/* max entries >= ATEXIT_SIZE */
-	struct atexit_fn {
-		void (*fn_ptr)(void *);
-		void *fn_arg;		/* argument for CXA callback */
-		void *fn_dso;		/* shared module handle */
-	} fns[1];			/* the table itself */
-};
+#include "private/bionic_page.h"
 
-static struct atexit *__atexit;
-static int restartloop;
-
-/* BEGIN android-changed: __unregister_atfork is used by __cxa_finalize */
+extern void __libc_stdio_cleanup(void);
 extern void __unregister_atfork(void* dso);
-/* END android-changed */
 
-/*
- * Function pointers are stored in a linked list of pages. The list
- * is initially empty, and pages are allocated on demand. The first
- * function pointer in the first allocated page (the last one in
- * the linked list) is reserved for the cleanup function.
- *
- * Outside the following functions, all pages are mprotect()'ed
- * to prevent unintentional/malicious corruption.
- */
+typedef struct AtexitEntry {
+  void (*fn)(void*);  /* the __cxa_atexit callback */
+  void* arg;          /* argument for fn callback */
+  void* dso;          /* shared module handle */
+} AtexitEntry;
 
-/*
- * Register a function to be performed at exit or when a shared object
- * with the given dso handle is unloaded dynamically.  Also used as
- * the backend for atexit().  For more info on this API, see:
- *
- *	http://www.codesourcery.com/cxx-abi/abi.html#dso-dtor
- */
-int
-__cxa_atexit(void (*func)(void *), void *arg, void *dso)
-{
-	struct atexit_fn *fnp;
-	size_t pgsize = getpagesize();
-	int ret = -1;
+typedef struct AtexitArray {
+  AtexitEntry* array_;
+  size_t size_;
+  size_t extracted_count_;
+  size_t capacity_;
+  uint64_t total_appends_;
+} AtexitArray;
 
-	if (pgsize < sizeof(struct atexit))
-		return (-1);
-	_ATEXIT_LOCK();
-	struct atexit *p = __atexit;
-	if (p != NULL) {
-		if (p->ind + 1 >= p->max)
-			p = NULL;
-		else if (mprotect(p, pgsize, PROT_READ | PROT_WRITE))
-			goto unlock;
-	}
-	if (p == NULL) {
-		p = mmap(NULL, pgsize, PROT_READ | PROT_WRITE,
-		    MAP_ANON | MAP_PRIVATE, -1, 0);
-		if (p == MAP_FAILED)
-			goto unlock;
-/* BEGIN android-changed */
-		prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, pgsize,
-		    "atexit handlers");
-/* END android-changed */
-		if (__atexit == NULL) {
-			memset(&p->fns[0], 0, sizeof(p->fns[0]));
-			p->ind = 1;
-		} else
-			p->ind = 0;
-		p->max = (pgsize - ((char *)&p->fns[0] - (char *)p)) /
-		    sizeof(p->fns[0]);
-		p->next = __atexit;
-		__atexit = p;
-	}
-	fnp = &p->fns[p->ind++];
-	fnp->fn_ptr = func;
-	fnp->fn_arg = arg;
-	fnp->fn_dso = dso;
-	if (mprotect(p, pgsize, PROT_READ))
-		goto unlock;
-	restartloop = 1;
-	ret = 0;
-unlock:
-	_ATEXIT_UNLOCK();
-	return (ret);
+static inline size_t atexit_page_start_of_index(size_t idx) {
+  return PAGE_START(idx * sizeof(AtexitEntry));
 }
 
-/*
- * Call all handlers registered with __cxa_atexit() for the shared
- * object owning 'dso'.
- * Note: if 'dso' is NULL, then all remaining handlers are called.
- */
-void
-__cxa_finalize(void *dso)
-{
-	struct atexit *p, *q;
-	struct atexit_fn fn;
-	int n, pgsize = getpagesize();
-	static int call_depth;
+static inline size_t atexit_page_end_of_index(size_t idx) {
+  return PAGE_END(idx * sizeof(AtexitEntry));
+}
 
-	_ATEXIT_LOCK();
-	call_depth++;
+static inline bool atexit_array_needs_recompaction(const AtexitArray* a) {
+  return atexit_page_end_of_index(a->size_ - a->extracted_count_) <
+         atexit_page_end_of_index(a->size_);
+}
 
-restart:
-	restartloop = 0;
-	for (p = __atexit; p != NULL; p = p->next) {
-		for (n = p->ind; --n >= 0;) {
-			if (p->fns[n].fn_ptr == NULL)
-				continue;	/* already called */
-			if (dso != NULL && dso != p->fns[n].fn_dso)
-				continue;	/* wrong DSO */
+static void atexit_array_set_writable(AtexitArray* a, bool writable,
+                                      size_t start_idx, size_t num_entries) {
+  if (a->array_ == NULL || num_entries == 0) return;
 
-			/*
-			 * Mark handler as having been already called to avoid
-			 * dupes and loops, then call the appropriate function.
-			 */
-			fn = p->fns[n];
-			if (mprotect(p, pgsize, PROT_READ | PROT_WRITE) == 0) {
-				p->fns[n].fn_ptr = NULL;
-				mprotect(p, pgsize, PROT_READ);
-			}
-			_ATEXIT_UNLOCK();
-			(*fn.fn_ptr)(fn.fn_arg);
-			_ATEXIT_LOCK();
-			if (restartloop)
-				goto restart;
-		}
-	}
+  const size_t start_byte = atexit_page_start_of_index(start_idx);
+  const size_t stop_byte = atexit_page_end_of_index(start_idx + num_entries);
+  const size_t byte_len = stop_byte - start_byte;
+  if (byte_len == 0) return;
 
-	call_depth--;
+  const int prot = PROT_READ | (writable ? PROT_WRITE : 0);
+  if (mprotect((char*)a->array_ + start_byte, byte_len, prot) != 0) {
+    async_safe_fatal("mprotect failed on atexit array: %m");
+  }
+}
 
-	/*
-	 * If called via exit(), unmap the pages since we have now run
-	 * all the handlers.  We defer this until calldepth == 0 so that
-	 * we don't unmap things prematurely if called recursively.
-	 */
-	if (dso == NULL && call_depth == 0) {
-		for (p = __atexit; p != NULL; ) {
-			q = p;
-			p = p->next;
-			munmap(q, pgsize);
-		}
-		__atexit = NULL;
-	}
-	_ATEXIT_UNLOCK();
+static bool atexit_array_next_capacity(size_t capacity, size_t* result) {
+  if (capacity == 0) {
+    *result = PAGE_END(sizeof(AtexitEntry)) / sizeof(AtexitEntry);
+    return true;
+  }
+  size_t num_bytes = 0;
+  if (__builtin_mul_overflow(atexit_page_end_of_index(capacity), (size_t)2, &num_bytes)) {
+    async_safe_format_log(ANDROID_LOG_WARN, "libc",
+                          "__cxa_atexit: capacity calculation overflow");
+    return false;
+  }
+  *result = num_bytes / sizeof(AtexitEntry);
+  return true;
+}
 
-	/* If called via exit(), flush output of all open files. */
-	if (dso == NULL) {
-		extern void __libc_stdio_cleanup(void);
-		__libc_stdio_cleanup();
-	}
+static __attribute__((noinline)) bool atexit_array_expand_capacity(AtexitArray* a) {
+  size_t new_capacity = 0;
+  if (!atexit_array_next_capacity(a->capacity_, &new_capacity)) return false;
+  const size_t new_capacity_bytes = atexit_page_end_of_index(new_capacity);
+  const size_t old_capacity_bytes = a->capacity_ > 0 ? atexit_page_end_of_index(a->capacity_) : 0;
 
-  /* BEGIN android-changed: call __unregister_atfork if dso is not null */
+  /*
+   * Android 10 seccomp policies (mediaswcodec, mediacodec, crash_dump,
+   * configstore) disallow or restrict MREMAP_MAYMOVE, while mmap,
+   * mprotect(PROT_READ|PROT_WRITE), munmap, madvise, and prctl(PR_SET_VMA)
+   * are permitted everywhere. Grow via mmap + memcpy + munmap so the table
+   * remains a single contiguous [anon:atexit handlers] VMA without mremap.
+   */
+  void* new_pages = mmap(NULL, new_capacity_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (new_pages == MAP_FAILED) {
+    async_safe_format_log(ANDROID_LOG_WARN, "libc",
+                          "__cxa_atexit: mmap failed to allocate %zu bytes: %m",
+                          new_capacity_bytes);
+    return false;
+  }
+
+  if (a->array_ != NULL) {
+    memcpy(new_pages, a->array_, a->size_ * sizeof(AtexitEntry));
+    munmap(a->array_, old_capacity_bytes);
+  }
+
+  prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, new_pages, new_capacity_bytes, "atexit handlers");
+  a->array_ = (AtexitEntry*)new_pages;
+  a->capacity_ = new_capacity;
+  atexit_array_set_writable(a, false, 0, a->capacity_);
+  return true;
+}
+
+static __attribute__((noinline)) bool atexit_array_append_entry(AtexitArray* a,
+                                                                const AtexitEntry entry) {
+  if (a->size_ >= a->capacity_ && !atexit_array_expand_capacity(a)) return false;
+
+  size_t idx = a->size_++;
+
+  atexit_array_set_writable(a, true, idx, 1);
+  a->array_[idx] = entry;
+  ++a->total_appends_;
+  atexit_array_set_writable(a, false, idx, 1);
+
+  return true;
+}
+
+static __attribute__((noinline)) AtexitEntry atexit_array_extract_entry(AtexitArray* a,
+                                                                        size_t idx) {
+  AtexitEntry result = a->array_[idx];
+  const AtexitEntry empty = { NULL, NULL, NULL };
+
+  atexit_array_set_writable(a, true, idx, 1);
+  a->array_[idx] = empty;
+  ++a->extracted_count_;
+  atexit_array_set_writable(a, false, idx, 1);
+
+  return result;
+}
+
+static __attribute__((noinline)) void atexit_array_recompact(AtexitArray* a) {
+  if (!atexit_array_needs_recompaction(a)) return;
+
+  atexit_array_set_writable(a, true, 0, a->size_);
+
+  size_t src = 0, dst = 0;
+  while (src < a->size_ && a->array_[src].fn != NULL) {
+    ++src;
+    ++dst;
+  }
+
+  const AtexitEntry empty = { NULL, NULL, NULL };
+  for (; src < a->size_; ++src) {
+    const AtexitEntry entry = a->array_[src];
+    a->array_[src] = empty;
+    if (entry.fn != NULL) {
+      a->array_[dst++] = entry;
+    }
+  }
+
+  size_t old_bytes = atexit_page_end_of_index(a->size_);
+  size_t new_bytes = atexit_page_end_of_index(dst);
+  if (new_bytes < old_bytes) {
+    madvise((char*)a->array_ + new_bytes, old_bytes - new_bytes, MADV_DONTNEED);
+  }
+
+  atexit_array_set_writable(a, false, 0, a->size_);
+
+  a->size_ = dst;
+  a->extracted_count_ = 0;
+}
+
+static __attribute__((used)) AtexitArray g_array;
+static pthread_mutex_t g_atexit_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void atexit_lock(void) {
+  pthread_mutex_lock(&g_atexit_lock);
+}
+
+static inline void atexit_unlock(void) {
+  pthread_mutex_unlock(&g_atexit_lock);
+}
+
+int __cxa_atexit(void (*func)(void*), void* arg, void* dso) {
+  int result = -1;
+
+  if (func != NULL) {
+    const AtexitEntry entry = { .fn = func, .arg = arg, .dso = dso };
+    atexit_lock();
+    if (atexit_array_append_entry(&g_array, entry)) {
+      result = 0;
+    }
+    atexit_unlock();
+  }
+
+  return result;
+}
+
+void __cxa_finalize(void* dso) {
+  atexit_lock();
+
+  static uint32_t call_depth = 0;
+  ++call_depth;
+
+restart:;
+  const uint64_t total_appends = g_array.total_appends_;
+
+  for (size_t idx = g_array.size_; idx > 0; --idx) {
+    const size_t i = idx - 1;
+    if (g_array.array_[i].fn == NULL || (dso != NULL && g_array.array_[i].dso != dso)) {
+      continue;
+    }
+
+    const AtexitEntry entry = atexit_array_extract_entry(&g_array, i);
+
+    atexit_unlock();
+    entry.fn(entry.arg);
+    atexit_lock();
+
+    if (g_array.total_appends_ != total_appends) {
+      goto restart;
+    }
+  }
+
+  --call_depth;
+  if (call_depth == 0 && dso != NULL) {
+    atexit_array_recompact(&g_array);
+  }
+
+  atexit_unlock();
+
   if (dso != NULL) {
     __unregister_atfork(dso);
+  } else {
+    __libc_stdio_cleanup();
   }
-  /* END android-changed */
 }

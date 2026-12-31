@@ -146,8 +146,9 @@ int pthread_key_delete(pthread_key_t key) {
   }
   key &= ~KEY_VALID_FLAG;
   // Increase seq to invalidate values in all threads.
-  uintptr_t seq = atomic_load_explicit(&key_map[key].seq, memory_order_relaxed);
+  uintptr_t seq = atomic_load_explicit(&key_map[key].seq, memory_order_acquire);
   if (SeqOfKeyInUse(seq)) {
+    atomic_store_explicit(&key_map[key].key_destructor, 0, memory_order_release);
     if (atomic_compare_exchange_strong(&key_map[key].seq, &seq, seq + SEQ_INCREMENT_STEP)) {
       return 0;
     }

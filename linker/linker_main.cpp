@@ -75,9 +75,21 @@ static soinfo* somain; // main process, always the one after libdl_info
 static soinfo* solinker;
 static soinfo* vdso; // vdso if present
 
+static unsigned long long g_solist_adds = 0;
+static unsigned long long g_solist_subs = 0;
+
+unsigned long long solist_get_adds() {
+  return g_solist_adds;
+}
+
+unsigned long long solist_get_subs() {
+  return g_solist_subs;
+}
+
 void solist_add_soinfo(soinfo* si) {
   sonext->next = si;
   sonext = si;
+  g_solist_adds++;
 }
 
 bool solist_remove_soinfo(soinfo* si) {
@@ -102,6 +114,7 @@ bool solist_remove_soinfo(soinfo* si) {
   if (si == sonext) {
     sonext = prev;
   }
+  g_solist_subs++;
 
   return true;
 }
@@ -691,6 +704,7 @@ __linker_init_post_relocation(KernelArgumentBlock& args, soinfo& tmp_linker_so) 
   // get correct libdl_info we need to call constructors
   // before get_libdl_info().
   sonext = solist = solinker = get_libdl_info(kLinkerPath, tmp_linker_so);
+  g_solist_adds = 1;
   g_default_namespace.add_soinfo(solinker);
   init_link_map_head(*solinker, kLinkerPath);
 
